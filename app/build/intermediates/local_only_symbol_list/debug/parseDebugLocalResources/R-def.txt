@@ -1,0 +1,32 @@
+R_DEF: Internal format may change without notice
+local
+color black
+color purple_200
+color purple_500
+color purple_700
+color teal_200
+color teal_700
+color white
+id copyButton
+id languageSpinner
+id progressBar
+id statusText
+id summarizeButton
+id summaryCard
+id summaryText
+id textView
+id urlEditText
+layout activity_main
+string app_name
+string copied_to_clipboard
+string copy_summary
+string error_generic
+string error_invalid_url
+string error_no_transcript
+string extracting_transcript
+string generating_summary
+string language_label
+string loading
+string summarize_button
+string url_hint
+style Theme.YouTubeSummaryApp

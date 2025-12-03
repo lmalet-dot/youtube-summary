@@ -1,0 +1,549 @@
+package com.youtubesummary.app
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.concurrent.TimeUnit
+import kotlin.math.min
+
+class SummaryRepository {
+
+    private val client = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .build()
+
+    // Utiliser la clé API depuis Config
+    private val openAiApiKey = Config.OPENAI_API_KEY
+
+    suspend fun getYouTubeTranscript(videoId: String): String? = withContext(Dispatchers.IO) {
+        try {
+            // Méthode 1 : Essayer directement l'API timedtext avec plusieurs langues (plus rapide)
+            val directLanguages = listOf("en", "fr", "es", "de", "it", "pt", "zh", "ja", "ko", "ru", "ar", "nl", "pl", "tr", "hi", "vi", "id", "th", "cs", "sv", "no", "da", "fi", "el", "he", "uk", "ro", "hu", "bg", "sk", "hr", "sr", "sl", "et", "lv", "lt", "mt", "ga", "cy", "is", "mk", "sq", "bs", "az", "ka", "hy", "be", "kk", "ky", "uz", "mn", "ne", "si", "my", "km", "lo", "am", "sw", "zu", "af", "xh", "yo", "ig", "ha", "so", "mg", "rw", "ny", "sn", "st", "tn", "ve", "ts", "ss", "nr", "nso")
+            
+            for (lang in directLanguages) {
+                try {
+                    val transcript = tryGetTranscriptDirectly(videoId, lang)
+                    if (transcript != null && transcript.length > 50) {
+                        return@withContext transcript
+                    }
+                } catch (e: Exception) {
+                    continue
+                }
+            }
+            
+            // Méthode 2 : Obtenir la page et extraire depuis ytInitialPlayerResponse
+            val videoPageUrl = "https://www.youtube.com/watch?v=$videoId"
+            val videoPageRequest = Request.Builder()
+                .url(videoPageUrl)
+                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+                .addHeader("Accept", "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8")
+                .addHeader("Accept-Language", "en-US,en;q=0.9,fr;q=0.8")
+                .addHeader("Accept-Encoding", "identity") // Important : ne pas utiliser gzip pour pouvoir parser
+                .addHeader("Referer", "https://www.youtube.com/")
+                .addHeader("Cookie", "CONSENT=YES+cb; YSC=dQw4w9WgXcQ")
+                .get()
+                .build()
+
+            val videoPageResponse = client.newCall(videoPageRequest).execute()
+            if (!videoPageResponse.isSuccessful) {
+                return@withContext null
+            }
+            
+            val videoPageContent = videoPageResponse.body?.string() ?: return@withContext null
+
+            // Chercher ytInitialPlayerResponse
+            val transcriptFromResponse = extractFromPlayerResponse(videoPageContent, videoId)
+            if (transcriptFromResponse != null && transcriptFromResponse.length > 50) {
+                return@withContext transcriptFromResponse
+            }
+
+            // Chercher dans ytInitialData
+            val transcriptFromData = extractFromInitialData(videoPageContent, videoId)
+            if (transcriptFromData != null && transcriptFromData.length > 50) {
+                return@withContext transcriptFromData
+            }
+
+            // Extraire les langues disponibles et essayer
+            val availableLanguages = extractAvailableLanguagesFromPage(videoPageContent)
+            for (lang in availableLanguages) {
+                try {
+                    val transcript = tryGetTranscriptDirectly(videoId, lang)
+                    if (transcript != null && transcript.length > 50) {
+                        return@withContext transcript
+                    }
+                } catch (e: Exception) {
+                    continue
+                }
+            }
+            
+            return@withContext null
+        } catch (e: Exception) {
+            e.printStackTrace()
+            return@withContext null
+        }
+    }
+
+    private suspend fun tryGetTranscriptDirectly(videoId: String, lang: String): String? {
+        val cleanLang = lang.split("-")[0].lowercase()
+        val urlFormats = listOf(
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=$cleanLang",
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=$cleanLang&fmt=xml3",
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=$cleanLang&fmt=srv3",
+            "https://www.youtube.com/api/timedtext?v=$videoId&lang=$cleanLang&fmt=vtt",
+            "https://www.youtube.com/api/timedtext?lang=$cleanLang&v=$videoId",
+            "https://www.youtube.com/api/timedtext?lang=$cleanLang&v=$videoId&fmt=xml3"
+        )
+        
+        for (url in urlFormats) {
+            try {
+                val request = Request.Builder()
+                    .url(url)
+                    .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                    .addHeader("Accept", "application/xml,text/xml,text/vtt,*/*")
+                    .addHeader("Referer", "https://www.youtube.com/watch?v=$videoId")
+                    .get()
+                    .build()
+
+                val response = client.newCall(request).execute()
+                if (response.isSuccessful) {
+                    val content = response.body?.string()
+                    content?.let {
+                        val transcript = when {
+                            it.trim().startsWith("WEBVTT") -> parseVttTranscript(it)
+                            it.contains("<transcript>") || it.contains("<text") -> parseTranscriptXml(it)
+                            else -> parseTranscriptXml(it)
+                        }
+                        if (transcript != null && transcript.length > 50) {
+                            return transcript
+                        }
+                    }
+                }
+            } catch (e: Exception) {
+                continue
+            }
+        }
+        return null
+    }
+
+    private suspend fun extractFromPlayerResponse(pageContent: String, videoId: String): String? = withContext(Dispatchers.IO) {
+        try {
+            // Chercher var ytInitialPlayerResponse
+            val markers = listOf(
+                "var ytInitialPlayerResponse =",
+                "ytInitialPlayerResponse =",
+                "\"ytInitialPlayerResponse\":"
+            )
+            
+            for (marker in markers) {
+                val startIndex = pageContent.indexOf(marker)
+                if (startIndex == -1) continue
+                
+                var jsonStart = pageContent.indexOf('{', startIndex)
+                if (jsonStart == -1) continue
+                
+                // Parser le JSON
+                var braceCount = 0
+                var jsonEnd = jsonStart
+                var inString = false
+                var escapeNext = false
+                
+                val maxIndex = min(jsonStart + 10000000, pageContent.length)
+                for (i in jsonStart until maxIndex) {
+                    val char = pageContent[i]
+                    if (escapeNext) {
+                        escapeNext = false
+                        continue
+                    }
+                    if (char == '\\') {
+                        escapeNext = true
+                        continue
+                    }
+                    if (char == '"') {
+                        inString = !inString
+                        continue
+                    }
+                    if (!inString) {
+                        if (char == '{') braceCount++
+                        if (char == '}') {
+                            braceCount--
+                            if (braceCount == 0) {
+                                jsonEnd = i + 1
+                                break
+                            }
+                        }
+                    }
+                }
+                
+                if (jsonEnd > jsonStart) {
+                    try {
+                        val jsonStr = pageContent.substring(jsonStart, jsonEnd)
+                        val playerResponse = JSONObject(jsonStr)
+                        
+                        // Naviguer: captions -> playerCaptionsTracklistRenderer -> captionTracks
+                        val captions = playerResponse.optJSONObject("captions")
+                        val playerCaptions = captions?.optJSONObject("playerCaptionsTracklistRenderer")
+                        val captionTracks = playerCaptions?.optJSONArray("captionTracks")
+                        
+                        if (captionTracks != null && captionTracks.length() > 0) {
+                            for (i in 0 until captionTracks.length()) {
+                                val track = captionTracks.getJSONObject(i)
+                                val baseUrl = track.optString("baseUrl", "")
+                                if (baseUrl.isNotEmpty()) {
+                                    val url = if (baseUrl.contains("fmt=")) baseUrl else "$baseUrl&fmt=xml3"
+                                    val transcript = downloadTranscriptFromUrl(url)
+                                    if (transcript != null && transcript.length > 50) {
+                                        return@withContext transcript
+                                    }
+                                }
+                            }
+                        }
+                    } catch (e: Exception) {
+                        continue
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return@withContext null
+    }
+
+    private suspend fun extractFromInitialData(pageContent: String, videoId: String): String? = withContext(Dispatchers.IO) {
+        try {
+            // Chercher var ytInitialData
+            val startIndex = pageContent.indexOf("var ytInitialData =")
+            if (startIndex == -1) return@withContext null
+            
+            var jsonStart = pageContent.indexOf('{', startIndex)
+            if (jsonStart == -1) return@withContext null
+            
+            // Parser le JSON (même méthode)
+            var braceCount = 0
+            var jsonEnd = jsonStart
+            var inString = false
+            var escapeNext = false
+            
+            val maxIndex = min(jsonStart + 10000000, pageContent.length)
+            for (i in jsonStart until maxIndex) {
+                val char = pageContent[i]
+                if (escapeNext) {
+                    escapeNext = false
+                    continue
+                }
+                if (char == '\\') {
+                    escapeNext = true
+                    continue
+                }
+                if (char == '"') {
+                    inString = !inString
+                    continue
+                }
+                if (!inString) {
+                    if (char == '{') braceCount++
+                    if (char == '}') {
+                        braceCount--
+                        if (braceCount == 0) {
+                            jsonEnd = i + 1
+                            break
+                        }
+                    }
+                }
+            }
+            
+            if (jsonEnd > jsonStart) {
+                try {
+                    val jsonStr = pageContent.substring(jsonStart, jsonEnd)
+                    // Chercher captionTracks dans le JSON
+                    val captionPattern = Regex("\"captionTracks\":\\s*\\[(.*?)\\]", RegexOption.DOT_MATCHES_ALL)
+                    val match = captionPattern.find(jsonStr)
+                    if (match != null) {
+                        val tracksJson = "[${match.groupValues[1]}]"
+                        val tracks = JSONArray(tracksJson)
+                        for (i in 0 until tracks.length()) {
+                            val track = tracks.getJSONObject(i)
+                            val baseUrl = track.optString("baseUrl", "")
+                            if (baseUrl.isNotEmpty()) {
+                                val url = if (baseUrl.contains("fmt=")) baseUrl else "$baseUrl&fmt=xml3"
+                                val transcript = downloadTranscriptFromUrl(url)
+                                if (transcript != null && transcript.length > 50) {
+                                    return@withContext transcript
+                                }
+                            }
+                        }
+                    }
+                } catch (e: Exception) {
+                    e.printStackTrace()
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return@withContext null
+    }
+
+    private fun extractAvailableLanguagesFromPage(pageContent: String): List<String> {
+        val languages = mutableSetOf<String>()
+        try {
+            // Chercher languageCode dans le contenu
+            val patterns = listOf(
+                Regex("\"languageCode\":\\s*\"([a-z]{2}(?:-[A-Z]{2})?)\"", RegexOption.IGNORE_CASE),
+                Regex("lang=([a-z]{2})", RegexOption.IGNORE_CASE)
+            )
+            
+            patterns.forEach { pattern ->
+                pattern.findAll(pageContent).forEach { match ->
+                    val lang = match.groupValues[1].split("-")[0].lowercase()
+                    if (lang.length == 2) {
+                        languages.add(lang)
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return languages.toList()
+    }
+
+    private suspend fun downloadTranscriptFromUrl(url: String): String? {
+        try {
+            val request = Request.Builder()
+                .url(url)
+                .addHeader("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
+                .addHeader("Accept", "application/xml,text/xml,text/vtt,*/*")
+                .addHeader("Referer", "https://www.youtube.com/")
+                .get()
+                .build()
+            
+            val response = client.newCall(request).execute()
+            if (response.isSuccessful) {
+                val contentType = response.header("Content-Type") ?: ""
+                val content = response.body?.string()
+                content?.let {
+                    val transcript = when {
+                        contentType.contains("vtt") || it.trim().startsWith("WEBVTT") -> {
+                            parseVttTranscript(it)
+                        }
+                        it.contains("<transcript>") || it.contains("<text") -> {
+                            parseTranscriptXml(it)
+                        }
+                        else -> {
+                            parseTranscriptXml(it)
+                        }
+                    }
+                    if (transcript != null && transcript.length > 50) {
+                        return transcript
+                    }
+                }
+            }
+        } catch (e: Exception) {
+            e.printStackTrace()
+        }
+        return null
+    }
+
+    private fun parseVttTranscript(vtt: String): String? {
+        try {
+            val lines = vtt.lines()
+            val transcriptParts = mutableListOf<String>()
+            
+            for (line in lines) {
+                if (line.startsWith("WEBVTT") || line.startsWith("NOTE") || 
+                    line.matches(Regex("""^\d{2}:\d{2}:\d{2}"""))) {
+                    continue
+                }
+                if (line.trim().isEmpty()) continue
+                if (line.contains("<c>") || line.contains("</c>")) continue
+                
+                val cleanLine = line
+                    .replace(Regex("<[^>]+>"), "")
+                    .replace("&nbsp;", " ")
+                    .trim()
+                
+                if (cleanLine.isNotEmpty()) {
+                    transcriptParts.add(cleanLine)
+                }
+            }
+            
+            val transcript = transcriptParts.joinToString(" ")
+            return if (transcript.isNotEmpty() && transcript.length > 10) transcript else null
+        } catch (e: Exception) {
+            e.printStackTrace()
+            return null
+        }
+    }
+
+    private fun parseTranscriptXml(xml: String): String? {
+        try {
+            var cleanedXml = xml
+                .replace(Regex("<!\\[CDATA\\[", RegexOption.IGNORE_CASE), "")
+                .replace("]]>", "")
+            
+            val textPatterns = listOf(
+                Regex("<text[^>]*>([^<]*)</text>", RegexOption.DOT_MATCHES_ALL),
+                Regex("<text[^>]*>(.*?)</text>", RegexOption.DOT_MATCHES_ALL),
+                Regex("""<text[^>]*start="[^"]*"[^>]*>(.*?)</text>""", RegexOption.DOT_MATCHES_ALL)
+            )
+            
+            val transcriptParts = mutableListOf<String>()
+            
+            for (pattern in textPatterns) {
+                val matches = pattern.findAll(cleanedXml)
+                matches.forEach { match ->
+                    val text = match.groupValues[1]
+                        .replace("&quot;", "\"")
+                        .replace("&amp;", "&")
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&apos;", "'")
+                        .replace("&#39;", "'")
+                        .replace("&#160;", " ")
+                        .replace("&nbsp;", " ")
+                        .replace(Regex("\\s+"), " ")
+                        .trim()
+                    if (text.isNotEmpty()) {
+                        transcriptParts.add(text)
+                    }
+                }
+                if (transcriptParts.isNotEmpty()) break
+            }
+            
+            val transcript = transcriptParts.joinToString(" ")
+            return if (transcript.isNotEmpty() && transcript.length > 10) transcript else null
+        } catch (e: Exception) {
+            e.printStackTrace()
+            return null
+        }
+    }
+
+    suspend fun generateSummary(transcript: String, language: String): String? = withContext(Dispatchers.IO) {
+        try {
+            if (!Config.isApiKeyConfigured()) {
+                return@withContext generateSimpleSummary(transcript)
+            }
+
+            val languageCode = getLanguageCode(language)
+            val maxTranscriptLength = 12000
+            val truncatedTranscript = if (transcript.length > maxTranscriptLength) {
+                transcript.take(maxTranscriptLength) + "... [transcription tronquée]"
+            } else {
+                transcript
+            }
+            
+            val prompt = """
+                Résumez la transcription suivante d'une vidéo YouTube en $language.
+                
+                Structurez le résumé de manière claire avec:
+                1. Un titre principal accrocheur
+                2. Les points clés importants sous forme de liste à puces (5-10 points)
+                3. Une conclusion brève résumant l'essentiel
+                
+                Assurez-vous que le résumé soit concis mais informatif, et qu'il soit entièrement en $language.
+                
+                Transcription:
+                $truncatedTranscript
+            """.trimIndent()
+
+            val jsonBody = JSONObject().apply {
+                put("model", "gpt-3.5-turbo")
+                put("messages", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("role", "user")
+                        put("content", prompt)
+                    })
+                })
+                put("max_tokens", 1000)
+                put("temperature", 0.7)
+            }
+
+            val requestBody = jsonBody.toString().toRequestBody("application/json".toMediaType())
+
+            val request = Request.Builder()
+                .url("https://api.openai.com/v1/chat/completions")
+                .post(requestBody)
+                .addHeader("Authorization", "Bearer $openAiApiKey")
+                .addHeader("Content-Type", "application/json")
+                .build()
+
+            val response = client.newCall(request).execute()
+            
+            if (response.isSuccessful) {
+                val responseBody = response.body?.string()
+                if (responseBody != null) {
+                    try {
+                        val jsonResponse = JSONObject(responseBody)
+                        val choices = jsonResponse.getJSONArray("choices")
+                        if (choices.length() > 0) {
+                            val message = choices.getJSONObject(0).getJSONObject("message")
+                            val content = message.getString("content")
+                            if (content.isNotEmpty()) {
+                                return@withContext content
+                            }
+                        }
+                    } catch (e: Exception) {
+                        e.printStackTrace()
+                    }
+                }
+            } else {
+                val errorBody = response.body?.string()
+                if (errorBody != null) {
+                    try {
+                        val errorJson = JSONObject(errorBody)
+                        val error = errorJson.optJSONObject("error")
+                        if (error != null) {
+                            val errorMessage = error.optString("message", "Erreur API OpenAI")
+                            throw Exception("Erreur API: $errorMessage")
+                        }
+                    } catch (e: Exception) {
+                        // Ignorer si ce n'est pas du JSON
+                    }
+                }
+            }
+            
+            generateSimpleSummary(transcript)
+        } catch (e: Exception) {
+            e.printStackTrace()
+            generateSimpleSummary(transcript)
+        }
+    }
+
+    private fun generateSimpleSummary(transcript: String): String {
+        val sentences = transcript.split(". ").filter { it.length > 20 }
+        val summaryLength = min(5, sentences.size)
+        val keyPoints = sentences.take(summaryLength)
+        
+        return buildString {
+            append("📝 Résumé de la vidéo\n\n")
+            append("Points clés:\n")
+            keyPoints.forEachIndexed { index, point ->
+                append("${index + 1}. ${point.trim()}\n")
+            }
+            if (sentences.size > summaryLength) {
+                append("\n... (${sentences.size - summaryLength} autres points)")
+            }
+        }
+    }
+
+    private fun getLanguageCode(language: String): String {
+        return when (language.lowercase()) {
+            "français", "french" -> "fr"
+            "english", "anglais" -> "en"
+            "español", "spanish" -> "es"
+            "deutsch", "german" -> "de"
+            "italiano", "italian" -> "it"
+            "português", "portuguese" -> "pt"
+            "中文", "chinese" -> "zh"
+            "日本語", "japanese" -> "ja"
+            "한국어", "korean" -> "ko"
+            "русский", "russian" -> "ru"
+            "العربية", "arabic" -> "ar"
+            else -> "fr"
+        }
+    }
+}
+

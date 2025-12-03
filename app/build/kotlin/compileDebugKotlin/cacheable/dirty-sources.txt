@@ -1,0 +1,4 @@
+C:\AndroidProjects\youtube-summary-app\app\src\main\java\com\youtubesummary\app\MainActivity.kt
+C:\AndroidProjects\youtube-summary-app\app\src\main\java\com\youtubesummary\app\summary_repository.kt
+C:\AndroidProjects\youtube-summary-app\app\src\main\java\com\youtubesummary\app\Config.kt
+C:\AndroidProjects\youtube-summary-app\app\src\main\java\com\youtubesummary\app\SummaryViewModel.kt

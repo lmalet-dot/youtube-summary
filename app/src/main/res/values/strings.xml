@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Résumé YouTube</string>
+    <string name="url_hint">Collez l\'URL de la vidéo YouTube</string>
+    <string name="summarize_button">Résumer</string>
+    <string name="copy_summary">Copier le résumé</string>
+    <string name="loading">Chargement en cours...</string>
+    <string name="extracting_transcript">Extraction de la transcription...</string>
+    <string name="generating_summary">Génération du résumé...</string>
+    <string name="error_invalid_url">URL YouTube invalide</string>
+    <string name="error_no_transcript">Aucune transcription disponible pour cette vidéo</string>
+    <string name="error_generic">Une erreur est survenue. Veuillez réessayer.</string>
+    <string name="language_label">Langue du résumé:</string>
+    <string name="copied_to_clipboard">Résumé copié dans le presse-papiers</string>
+</resources>
+
